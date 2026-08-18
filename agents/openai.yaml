@@ -1,0 +1,4 @@
+interface:
+  display_name: "大模型小显存探测器"
+  short_description: "通过 SSH 自动探测、验证并报告大模型小显存配置"
+  default_prompt: "使用 $llm-small-vram-probe 连接我的 GPU 服务器，默认执行有界真实试跑；自动选择 llama.cpp 或 vLLM，并验证真实上下文容量、并发与可复现启动命令。"
