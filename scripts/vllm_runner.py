@@ -11,14 +11,15 @@ import time
 from pathlib import Path
 
 from benchmark_runner import (
+    PromptCalibrationError,
     VramMonitor,
     build_prompt,
     classify_failure,
     execute_load,
+    failure_stops_branch,
     gpu_used_mib,
     health,
     port_is_free,
-    post_json,
     stream_ttft,
     summarize_measurements,
     terminate_owned,
@@ -202,6 +203,7 @@ def run_trial(
     load_window_s = None
     prompt_count = None
     capacity_target = prompt_tokens
+    explicit_failure = None
     started = time.monotonic()
     with log_path.open("w", encoding="utf-8") as log:
         executable_dir = str(Path(vllm).resolve().parent)
@@ -217,6 +219,7 @@ def run_trial(
             env=child_env(vllm),
         )
         ACTIVE_PROCESS = process
+        monitor.attach(process.pid)
         monitor.start()
         base_url = f"http://127.0.0.1:{port}"
         deadline = time.monotonic() + startup_timeout
@@ -239,12 +242,18 @@ def run_trial(
                     "max_tokens": 8,
                     "stream": False,
                 }
-                post_json(base_url, "/v1/chat/completions", warmup, request_timeout)
-                if validation_level in ("capacity", "performance"):
+                warmup_rows, warmup_window = execute_load(base_url, warmup, request_timeout, 1, 1)
+                if any(row.get("error") for row in warmup_rows):
+                    measured = warmup_rows
+                    load_window_s = warmup_window
+                    status = "failed"
+                if status != "failed" and validation_level in ("capacity", "performance"):
                     capacity_target = min(
                         max(64, int(candidate["context_per_slot"] * capacity_fill_ratio)),
                         max(64, candidate["context_per_slot"] - generated_tokens - 16),
                     )
+                if status == "failed":
+                    raise RuntimeError("warmup request failed")
                 messages, prompt_count = build_prompt(base_url, alias, capacity_target)
                 payload = {
                     "model": alias,
@@ -265,15 +274,27 @@ def run_trial(
                     base_url, payload, request_timeout, total_requests, slots
                 )
                 status = "success" if not any(row.get("error") for row in measured) else "failed"
+            except PromptCalibrationError as exc:
+                explicit_failure = "workload_invalid"
+                log.write(f"\nBENCHMARK_ERROR: {type(exc).__name__}: {exc}\n")
+                log.flush()
+                status = "failed"
             except Exception as exc:
                 log.write(f"\nBENCHMARK_ERROR: {type(exc).__name__}: {exc}\n")
                 log.flush()
+                status = "failed"
         terminate_owned(process)
         ACTIVE_PROCESS = None
     monitor.stop()
     log_text = log_path.read_text(encoding="utf-8", errors="replace")
     if status != "success":
-        failure_class = classify_failure(log_text, timed_out, process.returncode if process else None)
+        failure_class = classify_failure(
+            log_text,
+            timed_out,
+            process.returncode if process else None,
+            explicit=explicit_failure,
+            measurements=measured,
+        )
     validation = validate_capacity(
         measured,
         level=validation_level,
@@ -312,6 +333,7 @@ def run_trial(
         "log_path": str(log_path),
         "log_tail": "\n".join(log_text.splitlines()[-60:]),
         "peak_vram_mib": monitor.peak,
+        "telemetry_summary": monitor.summary,
         "vram_samples": monitor.samples,
         "prompt_tokens_target": capacity_target,
         "prompt_tokens_measured": prompt_count,
@@ -417,7 +439,7 @@ def main() -> int:
         )
         trial["role"] = "search"
         trials.append(trial)
-        if trial.get("failure_class") in ("dependency_missing", "unsupported"):
+        if failure_stops_branch(trial.get("failure_class")):
             break
         if args.validation_level != "performance" and validation_satisfies(
             trial.get("validation", {}), args.validation_level

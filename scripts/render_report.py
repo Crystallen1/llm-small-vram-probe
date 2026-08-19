@@ -215,7 +215,7 @@ def markdown_report(hardware: dict, decision: dict | None, models: list[dict], p
         f"| VRAM | {fmt(gpu.get('vram_total_mib'), 0)} MiB（探测时使用 {fmt(gpu.get('vram_used_mib'), 0)} MiB） |",
         f"| Compute Capability | {gpu.get('compute_capability') or '—'} |",
         f"| Driver / CUDA max | {gpu.get('driver_version') or '—'} / {gpu.get('cuda_driver_max') or '—'} |",
-        f"| PCIe | Gen {gpu.get('pcie_gen_current') or '—'} ×{gpu.get('pcie_width_current') or '—'}（最大 Gen {gpu.get('pcie_gen_max') or '—'} ×{gpu.get('pcie_width_max') or '—'}） |",
+        f"| PCIe（空闲探测） | Gen {gpu.get('pcie_gen_current') or '—'} ×{gpu.get('pcie_width_current') or '—'}（最大 Gen {gpu.get('pcie_gen_max') or '—'} ×{gpu.get('pcie_width_max') or '—'}） |",
         f"| CPU quota | {hardware.get('cpu', {}).get('cgroup_quota_cpus') or hardware.get('cpu', {}).get('affinity_count') or '—'} |",
         f"| RAM limit | {fmt((hardware.get('memory', {}).get('effective_limit_bytes') or 0) / 1024**3)} GiB |",
         f"| vLLM / Python | `{backends.get('vllm', {}).get('path') or '—'}` / `{backends.get('python_runtime', {}).get('python') or '—'}` |",
@@ -312,6 +312,27 @@ def markdown_report(hardware: dict, decision: dict | None, models: list[dict], p
                 f"{fmt(summary.get('output_token_throughput'))} |"
             )
         lines.extend(["", "> p95 仅在至少 20 个成功样本时显示；TTFT 是单流探针，不冒充并发 TTFT。"])
+        telemetry_rows = [row for row in results.get("trials", []) if row.get("telemetry_summary")]
+        if telemetry_rows:
+            lines.extend([
+                "",
+                "### 负载期资源证据",
+                "",
+                "| Trial | GPU 峰值利用率 | PCIe 最高观测 | cgroup RAM 峰值 MiB | 进程 RSS 峰值 MiB | 功耗峰值 W |",
+                "|---|---:|---:|---:|---:|---:|",
+            ])
+            for row in telemetry_rows:
+                telemetry = row["telemetry_summary"]
+                lines.append(
+                    f"| `{row['trial_id']}` | {fmt(telemetry.get('peak_gpu_util_percent'), 0)}% | "
+                    f"Gen {fmt(telemetry.get('max_observed_pcie_gen'), 0)} ×{fmt(telemetry.get('max_observed_pcie_width'), 0)} | "
+                    f"{fmt(telemetry.get('peak_cgroup_memory_mib'), 0)} | {fmt(telemetry.get('peak_process_rss_mib'), 0)} | "
+                    f"{fmt(telemetry.get('peak_power_w'))} |"
+                )
+            lines.extend([
+                "",
+                "> 空闲状态的 PCIe Gen1 可能由省电降速造成；只有负载期仍未升频并结合传输/利用率证据，才能判断 PCIe 瓶颈。",
+            ])
         native_rows = [row for row in results.get("trials", []) if row.get("native_memory")]
         if native_rows:
             lines.extend([
@@ -352,11 +373,15 @@ def markdown_report(hardware: dict, decision: dict | None, models: list[dict], p
     failures = [row for row in (results or {}).get("trials", []) if row.get("status") != "success"]
     if failures:
         for row in failures:
-            lines.append(f"- `{row['trial_id']}`：{row.get('failure_class')}；日志 `{row.get('log_path')}`。")
+            local_log = row.get("local_log_path")
+            log_display = f"[本地日志]({local_log})" if local_log else f"`{row.get('log_path')}`"
+            lines.append(f"- `{row['trial_id']}`：{row.get('failure_class')}；日志 {log_display}。")
     else:
         lines.append("无已记录失败，或尚未执行试跑。")
     for blocker in (results or {}).get("verification_blockers", []):
         lines.append(f"- 验证阻塞：`{blocker}`。")
+    for blocker in (results or {}).get("search_blockers", []):
+        lines.append(f"- 搜索停止原因：`{blocker}`。")
 
     summary_json = {
         "generated_at": utc_now(),
@@ -415,6 +440,12 @@ def main() -> int:
     models = [load_json(path) for path in args.model]
     plan = load_json(args.plan) if args.plan and Path(args.plan).exists() else None
     results = load_json(args.results) if args.results and Path(args.results).exists() else None
+    if results:
+        for row in results.get("trials", []):
+            name = Path(str(row.get("log_path") or "")).name
+            local_log = output / "logs" / name
+            if name and local_log.exists():
+                row["local_log_path"] = f"logs/{name}"
     discovery = load_json(args.discovery) if args.discovery and Path(args.discovery).exists() else None
     native_planning = load_json(args.native_planning) if args.native_planning and Path(args.native_planning).exists() else None
     markdown, summary = markdown_report(hardware, decision, models, plan, results, discovery, native_planning)

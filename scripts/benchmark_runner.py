@@ -34,6 +34,39 @@ DEPENDENCY_PATTERNS = re.compile(
     r"cannot import name|failed to load.*(?:\.so|extension)|shared object file.*not found",
     re.IGNORECASE,
 )
+WORKLOAD_PATTERNS = re.compile(
+    r"request\s*\([^)]*tokens\)\s*exceeds.*context|"
+    r"prompt.*(?:too long|exceeds).*context|maximum context length.*exceeded",
+    re.IGNORECASE,
+)
+
+
+class HttpRequestError(RuntimeError):
+    def __init__(self, path: str, status: int, body: str):
+        self.path = path
+        self.status = status
+        self.body = body
+        super().__init__(f"HTTP {status} {path}: {body[:500]}")
+
+
+class PromptCalibrationError(RuntimeError):
+    pass
+
+
+BRANCH_INVARIANT_FAILURES = {
+    "dependency_missing",
+    "unsupported",
+    "workload_invalid",
+    "request_rejected",
+}
+
+
+def failure_stops_branch(failure_class: str | None) -> bool:
+    return failure_class in BRANCH_INVARIANT_FAILURES
+
+
+def failure_allows_gpu_fallback(failure_class: str | None) -> bool:
+    return failure_class == "oom"
 
 
 def gpu_used_mib() -> int | None:
@@ -76,8 +109,12 @@ def post_json(base_url: str, path: str, payload: dict, timeout: float) -> dict:
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        return json.loads(response.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        raise HttpRequestError(path, int(exc.code), body) from exc
 
 
 def health(base_url: str, timeout: float = 2.0) -> bool:
@@ -88,7 +125,19 @@ def health(base_url: str, timeout: float = 2.0) -> bool:
         return False
 
 
-def build_prompt(base_url: str, alias: str, target_tokens: int) -> tuple[list[dict], int | None]:
+def _token_count(result: dict) -> int | None:
+    values = (result.get("input_tokens"), result.get("count"))
+    for value in values:
+        if value is not None:
+            count = int(value)
+            return count if count > 0 else None
+    tokens = result.get("tokens")
+    if isinstance(tokens, list) and tokens:
+        return len(tokens)
+    return None
+
+
+def build_prompt(base_url: str, alias: str, target_tokens: int) -> tuple[list[dict], int]:
     unit = (
         "本地部署大语言模型需要综合考虑模型权重、显存容量、系统内存、"
         "KV缓存、上下文长度、并发数量、PCIe与推理速度。"
@@ -98,47 +147,79 @@ def build_prompt(base_url: str, alias: str, target_tokens: int) -> tuple[list[di
         material = "\n".join(f"{i + 1}. {unit}" for i in range(repeats))
         return [{"role": "user", "content": "阅读材料后总结三个资源约束。\n" + material}]
 
-    def count(repeats: int) -> int | None:
+    def chat_counter(repeats: int) -> int | None:
         current_messages = messages(repeats)
-        attempts = (
-            ("/tokenize", {"model": alias, "prompt": current_messages[0]["content"]}),
-            ("/tokenize", {"content": current_messages[0]["content"], "add_special": True}),
-            ("/v1/chat/completions/input_tokens", {"model": alias, "messages": current_messages}),
+        result = post_json(
+            base_url,
+            "/v1/chat/completions/input_tokens",
+            {"model": alias, "messages": current_messages},
+            30,
         )
-        for path, payload in attempts:
-            try:
-                result = post_json(base_url, path, payload, 30)
-                if result.get("count") is not None:
-                    return int(result["count"])
-                if isinstance(result.get("tokens"), list):
-                    return len(result["tokens"])
-                if result.get("input_tokens") is not None:
-                    return int(result["input_tokens"])
-            except Exception:
-                continue
-        return None
+        return _token_count(result)
 
-    first = count(1)
-    if first is None:
-        repeats = max(1, target_tokens // 40)
-        return messages(repeats), None
-    low, high = 1, max(2, target_tokens // max(1, first) * 2 + 4)
-    while (value := count(high)) is not None and value < target_tokens:
-        high *= 2
-        if high > 4096:
+    def templated_counter(repeats: int) -> int | None:
+        current_messages = messages(repeats)
+        templated = post_json(base_url, "/apply-template", {"messages": current_messages}, 30)
+        prompt = templated.get("prompt")
+        if not isinstance(prompt, str) or not prompt:
+            return None
+        return _token_count(post_json(base_url, "/tokenize", {"content": prompt}, 30))
+
+    def content_counter(repeats: int) -> int | None:
+        content = messages(repeats)[0]["content"]
+        return _token_count(
+            post_json(base_url, "/tokenize", {"content": content, "add_special": True}, 30)
+        )
+
+    def prompt_counter(repeats: int) -> int | None:
+        content = messages(repeats)[0]["content"]
+        return _token_count(post_json(base_url, "/tokenize", {"model": alias, "prompt": content}, 30))
+
+    counter = None
+    first = second = None
+    for candidate_counter in (chat_counter, templated_counter, content_counter, prompt_counter):
+        try:
+            probe_first = candidate_counter(1)
+            probe_second = candidate_counter(2)
+        except Exception:
+            continue
+        if probe_first and probe_second and probe_second > probe_first:
+            counter = candidate_counter
+            first, second = probe_first, probe_second
             break
+    if counter is None or first is None or second is None:
+        raise PromptCalibrationError("没有找到返回正数且满足单调性的服务端 Token 计数接口")
+
+    tokens_per_repeat = max(1, second - first)
+    high = max(2, math.ceil((target_tokens - first) / tokens_per_repeat) + 2)
+    high = min(high, 4096)
+    value = counter(high)
+    while value is not None and value < target_tokens and high < 4096:
+        high *= 2
+        high = min(high, 4096)
+        value = counter(high)
+    low = 1
     best, best_tokens = 1, first
     while low <= high:
         middle = (low + high) // 2
-        value = count(middle)
+        value = counter(middle)
         if value is None:
-            break
+            raise PromptCalibrationError("Token 计数接口在校准过程中返回空结果")
         if value <= target_tokens:
             best, best_tokens = middle, value
             low = middle + 1
         else:
             high = middle - 1
-    return messages(best), best_tokens
+    final_tokens = counter(best)
+    if final_tokens is None or final_tokens <= 0 or final_tokens > target_tokens:
+        raise PromptCalibrationError(
+            f"最终 Prompt Token 校验失败：target={target_tokens}, observed={final_tokens}"
+        )
+    if target_tokens >= 64 and final_tokens < math.ceil(target_tokens * 0.95):
+        raise PromptCalibrationError(
+            f"最终 Prompt 未达到目标的 95%：target={target_tokens}, observed={final_tokens}"
+        )
+    return messages(best), final_tokens
 
 
 def stream_ttft(base_url: str, payload: dict, timeout: float) -> dict:
@@ -188,18 +269,88 @@ def stream_ttft(base_url: str, payload: dict, timeout: float) -> dict:
     }
 
 
+def _read_int(path: str) -> int | None:
+    try:
+        return int(Path(path).read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+
+
 class VramMonitor:
     def __init__(self, interval: float = 0.5):
         self.interval = interval
         self.samples: list[dict] = []
         self.stop_event = threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True)
+        self.process_pid: int | None = None
+
+    def attach(self, process_pid: int) -> None:
+        self.process_pid = process_pid
+
+    def _gpu_sample(self) -> dict:
+        fields = [
+            "memory.used",
+            "utilization.gpu",
+            "power.draw",
+            "temperature.gpu",
+            "clocks.sm",
+            "pcie.link.gen.current",
+            "pcie.link.width.current",
+        ]
+        try:
+            proc = subprocess.run(
+                ["nvidia-smi", f"--query-gpu={','.join(fields)}", "--format=csv,noheader,nounits", "-i", "0"],
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                raw = [item.strip() for item in proc.stdout.strip().splitlines()[0].split(",")]
+                values: list[float | int | None] = []
+                for index, item in enumerate(raw):
+                    try:
+                        values.append(int(float(item)) if index != 2 else float(item))
+                    except ValueError:
+                        values.append(None)
+                values += [None] * (len(fields) - len(values))
+                return {
+                    "used_mib": values[0],
+                    "gpu_util_percent": values[1],
+                    "power_w": values[2],
+                    "temperature_c": values[3],
+                    "sm_clock_mhz": values[4],
+                    "pcie_gen": values[5],
+                    "pcie_width": values[6],
+                }
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        return {"used_mib": gpu_used_mib()}
+
+    def _host_sample(self) -> dict:
+        memory_current = _read_int("/sys/fs/cgroup/memory.current")
+        if memory_current is None:
+            memory_current = _read_int("/sys/fs/cgroup/memory/memory.usage_in_bytes")
+        rss_kib = None
+        if self.process_pid:
+            try:
+                for line in Path(f"/proc/{self.process_pid}/status").read_text(encoding="utf-8").splitlines():
+                    if line.startswith("VmRSS:"):
+                        rss_kib = int(line.split()[1])
+                        break
+            except (OSError, ValueError, IndexError):
+                pass
+        return {
+            "cgroup_memory_mib": memory_current / 1024**2 if memory_current is not None else None,
+            "process_rss_mib": rss_kib / 1024 if rss_kib is not None else None,
+        }
 
     def _run(self) -> None:
         while not self.stop_event.is_set():
-            value = gpu_used_mib()
-            if value is not None:
-                self.samples.append({"time": time.time(), "used_mib": value})
+            sample = {"time": time.time(), **self._gpu_sample(), **self._host_sample()}
+            if sample.get("used_mib") is not None:
+                self.samples.append(sample)
             self.stop_event.wait(self.interval)
 
     def start(self) -> None:
@@ -211,7 +362,25 @@ class VramMonitor:
 
     @property
     def peak(self) -> int | None:
-        return max((row["used_mib"] for row in self.samples), default=None)
+        return max((int(row["used_mib"]) for row in self.samples if row.get("used_mib") is not None), default=None)
+
+    @property
+    def summary(self) -> dict:
+        def maximum(key: str) -> float | int | None:
+            values = [row[key] for row in self.samples if row.get(key) is not None]
+            return max(values, default=None)
+
+        return {
+            "peak_vram_mib": maximum("used_mib"),
+            "peak_gpu_util_percent": maximum("gpu_util_percent"),
+            "peak_power_w": maximum("power_w"),
+            "peak_temperature_c": maximum("temperature_c"),
+            "peak_sm_clock_mhz": maximum("sm_clock_mhz"),
+            "max_observed_pcie_gen": maximum("pcie_gen"),
+            "max_observed_pcie_width": maximum("pcie_width"),
+            "peak_cgroup_memory_mib": maximum("cgroup_memory_mib"),
+            "peak_process_rss_mib": maximum("process_rss_mib"),
+        }
 
 
 def replace_flag(args: list[str], flag: str, value: str) -> list[str]:
@@ -224,7 +393,24 @@ def replace_flag(args: list[str], flag: str, value: str) -> list[str]:
     return result
 
 
-def classify_failure(log_text: str, timed_out: bool, returncode: int | None) -> str:
+def parse_llama_offload(log_text: str) -> dict:
+    matches = re.findall(r"offloaded\s+(\d+)\s*/\s*(\d+)\s+layers\s+to\s+GPU", log_text, re.IGNORECASE)
+    if not matches:
+        return {"offloaded_layers": None, "total_layers": None}
+    offloaded, total = matches[-1]
+    return {"offloaded_layers": int(offloaded), "total_layers": int(total)}
+
+
+def classify_failure(
+    log_text: str,
+    timed_out: bool,
+    returncode: int | None,
+    *,
+    explicit: str | None = None,
+    measurements: list[dict] | None = None,
+) -> str:
+    if explicit:
+        return explicit
     if timed_out:
         return "timeout"
     if OOM_PATTERNS.search(log_text):
@@ -233,6 +419,11 @@ def classify_failure(log_text: str, timed_out: bool, returncode: int | None) -> 
         return "dependency_missing"
     if UNSUPPORTED_PATTERNS.search(log_text):
         return "unsupported"
+    if WORKLOAD_PATTERNS.search(log_text):
+        return "workload_invalid"
+    errors = [row.get("error_class") for row in (measurements or []) if row.get("error")]
+    if errors and all(item == "request_rejected" for item in errors):
+        return "request_rejected"
     return "runtime_error" if returncode is not None else "unknown"
 
 
@@ -294,6 +485,22 @@ def execute_load(
                 "usage": response.get("usage"),
                 "timings": response.get("timings"),
                 "error": None,
+                "error_class": None,
+                "http_status": 200,
+            }
+        except HttpRequestError as exc:
+            ended = time.perf_counter()
+            return {
+                "wall_s": ended - started,
+                "start_offset_s": started - load_started,
+                "end_offset_s": ended - load_started,
+                "finish_reason": None,
+                "usage": None,
+                "timings": None,
+                "error": str(exc),
+                "error_class": "request_rejected" if 400 <= exc.status < 500 else "runtime_error",
+                "http_status": exc.status,
+                "response_body": exc.body[:2000],
             }
         except Exception as exc:
             ended = time.perf_counter()
@@ -305,6 +512,8 @@ def execute_load(
                 "usage": None,
                 "timings": None,
                 "error": f"{type(exc).__name__}: {exc}",
+                "error_class": "runtime_error",
+                "http_status": None,
             }
 
     rows: list[dict] = []
@@ -430,10 +639,29 @@ def validation_satisfies(validation: dict, requested_level: str) -> bool:
     return grade == "performance_sampled"
 
 
+def effective_thread_count(hardware: dict | None = None) -> int:
+    cpu = (hardware or {}).get("cpu", {})
+    candidates: list[float] = []
+    for value in (
+        cpu.get("os_cpu_count"),
+        cpu.get("affinity_count"),
+        cpu.get("cgroup_quota_cpus"),
+    ):
+        try:
+            if value is not None and float(value) > 0:
+                candidates.append(float(value))
+        except (TypeError, ValueError):
+            pass
+    if not candidates:
+        affinity = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+        return max(1, int(affinity))
+    return max(1, math.floor(min(candidates)))
+
+
 def run_trial(
     server: str,
     candidate: dict,
-    ngl: int,
+    ngl: int | str,
     trial_number: int,
     output_dir: Path,
     port: int,
@@ -446,12 +674,18 @@ def run_trial(
     benchmark: bool,
     validation_level: str = "load",
     capacity_fill_ratio: float = 0.85,
+    native_fit: bool = False,
+    fit_target_mib: int = 1024,
 ) -> dict:
     trial_id = f"trial-{trial_number:03d}-{candidate['id']}-ngl{ngl}"
     safe_id = re.sub(r"[^A-Za-z0-9_.-]", "-", trial_id)
     log_path = output_dir / "logs" / f"{safe_id}.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
     args = replace_flag(candidate["server_args"], "-ngl", str(ngl))
+    if native_fit:
+        args = replace_flag(args, "-ngl", "auto")
+        args = replace_flag(args, "--fit", "on")
+        args = replace_flag(args, "--fit-target", str(fit_target_mib))
     args = replace_flag(args, "--port", str(port))
     args = replace_flag(args, "-t", str(threads))
     args = replace_flag(args, "-tb", str(threads))
@@ -467,6 +701,7 @@ def run_trial(
     load_window_s = None
     prompt_count = None
     capacity_target = prompt_tokens
+    explicit_failure = None
     start_monotonic = time.monotonic()
     with log_path.open("w", encoding="utf-8") as log:
         log.write("COMMAND: " + shell_join(command) + "\n")
@@ -478,6 +713,7 @@ def run_trial(
             text=True,
             start_new_session=True,
         )
+        monitor.attach(process.pid)
         monitor.start()
         base_url = f"http://127.0.0.1:{port}"
         deadline = time.monotonic() + startup_timeout
@@ -493,12 +729,6 @@ def run_trial(
 
         if status == "ready":
             try:
-                if benchmark and validation_level in ("capacity", "performance"):
-                    capacity_target = min(
-                        max(64, int(candidate["context_per_slot"] * capacity_fill_ratio)),
-                        max(64, candidate["context_per_slot"] - generated_tokens - 16),
-                    )
-                messages, prompt_count = build_prompt(base_url, candidate["model_alias"], capacity_target)
                 warmup = {
                     "model": candidate["model_alias"],
                     "messages": [{"role": "user", "content": "用一句话说明什么是GPU显存。"}],
@@ -506,8 +736,22 @@ def run_trial(
                     "max_tokens": 8,
                     "stream": False,
                 }
-                post_json(base_url, "/v1/chat/completions", warmup, request_timeout)
-                if benchmark:
+                warmup_rows, warmup_window = execute_load(base_url, warmup, request_timeout, 1, 1)
+                if any(row.get("error") for row in warmup_rows):
+                    measurements = warmup_rows
+                    load_window_s = warmup_window
+                    status = "failed"
+                elif not benchmark:
+                    measurements = warmup_rows
+                    load_window_s = warmup_window
+                    prompt_count = int((warmup_rows[0].get("usage") or {}).get("prompt_tokens") or 0) or None
+                if benchmark and status != "failed":
+                    if validation_level in ("capacity", "performance"):
+                        capacity_target = min(
+                            max(64, int(candidate["context_per_slot"] * capacity_fill_ratio)),
+                            max(64, candidate["context_per_slot"] - generated_tokens - 16),
+                        )
+                    messages, prompt_count = build_prompt(base_url, candidate["model_alias"], capacity_target)
                     payload = {
                         "model": candidate["model_alias"],
                         "messages": messages,
@@ -526,7 +770,13 @@ def run_trial(
                     measurements, load_window_s = execute_load(
                         base_url, payload, request_timeout, total_requests, slots
                     )
-                status = "success" if not any(row.get("error") for row in measurements) else "failed"
+                if measurements:
+                    status = "success" if not any(row.get("error") for row in measurements) else "failed"
+            except PromptCalibrationError as exc:
+                explicit_failure = "workload_invalid"
+                log.write(f"\nBENCHMARK_ERROR: {type(exc).__name__}: {exc}\n")
+                log.flush()
+                status = "failed"
             except Exception as exc:
                 log.write(f"\nBENCHMARK_ERROR: {type(exc).__name__}: {exc}\n")
                 log.flush()
@@ -534,8 +784,15 @@ def run_trial(
         terminate_owned(process)
     monitor.stop()
     log_text = log_path.read_text(encoding="utf-8", errors="replace")
+    offload = parse_llama_offload(log_text)
     if status != "success":
-        failure_class = classify_failure(log_text, timed_out, process.returncode if process else None)
+        failure_class = classify_failure(
+            log_text,
+            timed_out,
+            process.returncode if process else None,
+            explicit=explicit_failure,
+            measurements=measurements,
+        )
     validation = validate_capacity(
         measurements,
         level=validation_level,
@@ -551,7 +808,10 @@ def run_trial(
         "duration_s": round(time.monotonic() - start_monotonic, 3),
         "status": status,
         "failure_class": failure_class,
-        "ngl": ngl,
+        "ngl": offload["offloaded_layers"] if native_fit else (ngl if isinstance(ngl, int) else None),
+        "requested_ngl": ngl,
+        "native_fit": native_fit,
+        "native_offload": offload,
         "block_count": candidate.get("block_count"),
         "configuration": {
             "model_path": candidate["model_path"],
@@ -570,6 +830,7 @@ def run_trial(
         "log_path": str(log_path),
         "log_tail": "\n".join(log_text.splitlines()[-60:]),
         "peak_vram_mib": monitor.peak,
+        "telemetry_summary": monitor.summary,
         "vram_samples": monitor.samples,
         "prompt_tokens_target": capacity_target,
         "prompt_tokens_measured": prompt_count,
@@ -583,6 +844,7 @@ def run_trial(
 def main() -> int:
     parser = argparse.ArgumentParser(description="执行有界 llama-server 配置搜索")
     parser.add_argument("--plan", required=True)
+    parser.add_argument("--hardware", help="hardware.json；用于遵守 cgroup CPU 配额")
     parser.add_argument("--server", required=True)
     parser.add_argument("--output", required=True)
     parser.add_argument("--execute", action="store_true")
@@ -599,7 +861,9 @@ def main() -> int:
     parser.add_argument("--prompt-tokens", type=int, default=256)
     parser.add_argument("--validation-level", choices=["load", "capacity", "performance"], default="capacity")
     parser.add_argument("--capacity-fill-ratio", type=float, default=0.85)
-    parser.add_argument("--threads", type=int, default=max(1, len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)))
+    parser.add_argument("--threads", type=int, help="显式 CPU 线程数；默认取可见 CPU、affinity 与 cgroup quota 的最小值")
+    parser.add_argument("--native-fit", action="store_true", help="先运行 llama.cpp 原生 --fit 获取起始 GPU 层数")
+    parser.add_argument("--fit-target-mib", type=int, default=1024)
     args = parser.parse_args()
 
     if not args.execute or not args.yes:
@@ -622,6 +886,8 @@ def main() -> int:
         )
 
     plan = load_json(args.plan)
+    hardware = load_json(args.hardware) if args.hardware else None
+    threads = args.threads or effective_thread_count(hardware)
     candidates = plan.get("candidates") or []
     if not candidates:
         raise SystemExit("plan.json 中没有候选配置")
@@ -642,6 +908,23 @@ def main() -> int:
     tested: set[int] = set()
     best_ngl = None
     successful_ngls: set[int] = set()
+    search_blockers: list[str] = []
+
+    if args.native_fit and can_run():
+        native_trial = run_trial(
+            args.server, baseline_candidate, "auto", len(trials) + 1, output_dir, args.port,
+            threads, args.startup_timeout, args.request_timeout, 0,
+            min(args.generated_tokens, 8), min(args.prompt_tokens, 64), False, "load",
+            args.capacity_fill_ratio, native_fit=True, fit_target_mib=args.fit_target_mib,
+        )
+        native_trial["role"] = "native_fit"
+        trials.append(native_trial)
+        native_ngl = native_trial.get("ngl")
+        if native_trial["status"] == "success" and isinstance(native_ngl, int):
+            first = native_ngl
+            queue = [first]
+        elif native_trial.get("failure_class") not in ("unsupported",):
+            search_blockers.append(f"native_fit:{native_trial.get('failure_class') or 'unparsed_result'}")
 
     while queue and can_run():
         ngl = queue.pop(0)
@@ -650,7 +933,7 @@ def main() -> int:
         tested.add(ngl)
         trial = run_trial(
             args.server, baseline_candidate, ngl, len(trials) + 1, output_dir, args.port,
-            args.threads, args.startup_timeout, args.request_timeout, 0,
+            threads, args.startup_timeout, args.request_timeout, 0,
             min(args.generated_tokens, 8), min(args.prompt_tokens, 64), False, "load", args.capacity_fill_ratio,
         )
         trials.append(trial)
@@ -658,8 +941,11 @@ def main() -> int:
             successful_ngls.add(ngl)
             best_ngl = ngl if best_ngl is None else max(best_ngl, ngl)
             low = max(low, ngl + 1)
-        else:
+        elif failure_allows_gpu_fallback(trial.get("failure_class")):
             high = min(high, ngl - 1)
+        else:
+            search_blockers.append(f"residency_search:{trial.get('failure_class') or 'unknown'}")
+            break
         if low <= high:
             queue.append((low + high) // 2)
 
@@ -669,13 +955,16 @@ def main() -> int:
             break
         final_baseline = run_trial(
             args.server, baseline_candidate, final_ngl, len(trials) + 1, output_dir, args.port,
-            args.threads, args.startup_timeout, args.request_timeout, args.requests,
+            threads, args.startup_timeout, args.request_timeout, args.requests,
             args.generated_tokens, args.prompt_tokens, True, args.validation_level, args.capacity_fill_ratio,
         )
         trials.append(final_baseline)
         if final_baseline["status"] == "success" and validation_satisfies(final_baseline["validation"], args.validation_level):
             verified.append(final_baseline)
             best_ngl = final_ngl
+            break
+        if failure_stops_branch(final_baseline.get("failure_class")):
+            search_blockers.append(f"validation:{final_baseline.get('failure_class')}")
             break
 
     for candidate in candidates[1:]:
@@ -686,14 +975,18 @@ def main() -> int:
         while attempt >= 0 and can_run():
             trial = run_trial(
                 args.server, candidate, attempt, len(trials) + 1, output_dir, args.port,
-                args.threads, args.startup_timeout, args.request_timeout, args.requests,
+                threads, args.startup_timeout, args.request_timeout, args.requests,
                 args.generated_tokens, args.prompt_tokens, True, args.validation_level, args.capacity_fill_ratio,
             )
             trials.append(trial)
             if trial["status"] == "success" and validation_satisfies(trial["validation"], args.validation_level):
                 verified.append(trial)
                 break
-            if trial["failure_class"] == "unsupported":
+            if failure_stops_branch(trial["failure_class"]):
+                search_blockers.append(f"candidate:{trial['failure_class']}")
+                break
+            if not failure_allows_gpu_fallback(trial["failure_class"]):
+                search_blockers.append(f"candidate_non_monotonic:{trial['failure_class'] or 'unknown'}")
                 break
             attempt -= max(1, math.ceil(max(1, blocks) / 32))
 
@@ -711,6 +1004,9 @@ def main() -> int:
             "prompt_tokens": args.prompt_tokens,
             "validation_level": args.validation_level,
             "capacity_fill_ratio": args.capacity_fill_ratio,
+            "threads": threads,
+            "native_fit_requested": args.native_fit,
+            "fit_target_mib": args.fit_target_mib,
         },
         "binary_search": {
             "candidate_id": baseline_candidate["id"],
@@ -720,6 +1016,7 @@ def main() -> int:
         },
         "trials": trials,
         "successful_trial_ids": [row["trial_id"] for row in verified],
+        "search_blockers": search_blockers,
         "stopped_by_budget": not can_run(),
     }
     dump_json(output_dir / "results.json", result)

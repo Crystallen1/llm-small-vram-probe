@@ -52,8 +52,9 @@ GGUF 张量字节根据 Tensor Offset 推导，包含对齐间隙，适合做预
 
 - `trials[]`：不可变试验记录，包括命令、运行时 PATH、时间、状态/失败类型、日志、峰值 VRAM/RAM、请求计时、TTFT、吞吐和稳定性
 - `trials[].validation`：请求等级、验收等级、配置上下文/槽位、目标与实测 Prompt Token、填充率及并发成功数
-- `trials[].role`：`search`、`cold_retest` 或 `fallback`
+- `trials[].role`：`native_fit`、`search`、`cold_retest` 或 `fallback`
 - `trials[].measurements[]`：包含相对负载窗口的请求开始/结束时间；`validation.maximum_observed_request_overlap` 给出最大同时在途成功请求数
+- `trials[].telemetry_summary`：负载期 GPU 利用率/功耗/温度/时钟、PCIe 链路、cgroup RAM 与服务进程 RSS 峰值；空闲 PCIe 代际不得单独用作瓶颈结论
 - `trials[].native_memory`：从 vLLM 启动日志解析的权重、激活、CUDA Graph、KV 容量与最大并发证据
 - `trials[].summary.percentile_eligibility`：p50/p95/p99 的样本量资格；不满足时对应分位数字段为 `null`
 - `recommended_trial_id`、`cold_retest_trial_id`、`fallback_trial_id` 及对应验证布尔值

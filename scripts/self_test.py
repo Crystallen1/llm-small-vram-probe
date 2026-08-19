@@ -7,9 +7,22 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from benchmark_runner import summarize_measurements, validate_capacity, validation_satisfies
+from benchmark_runner import (
+    _token_count,
+    build_prompt,
+    classify_failure,
+    effective_thread_count,
+    failure_allows_gpu_fallback,
+    failure_stops_branch,
+    parse_llama_offload,
+    summarize_measurements,
+    validate_capacity,
+    validation_satisfies,
+)
 from render_report import choose_recommendation, hf_model_rows, verified_capacity
 from vllm_runner import make_fallback_candidate, parse_native_memory
 
@@ -60,6 +73,35 @@ def synthetic_gguf(path: Path) -> None:
 
 def call(*args: str) -> None:
     subprocess.run([sys.executable, *args], check=True, stdout=subprocess.DEVNULL)
+
+
+class TokenHandler(BaseHTTPRequestHandler):
+    def do_POST(self) -> None:
+        length = int(self.headers.get("Content-Length", "0"))
+        payload = json.loads(self.rfile.read(length).decode("utf-8"))
+        if self.path in ("/v1/chat/completions/input_tokens", "/apply-template"):
+            self.send_response(404)
+            self.end_headers()
+            self.wfile.write(b"{}")
+            return
+        if self.path == "/tokenize" and "content" in payload:
+            count = max(1, len(payload["content"].encode("utf-8")) // 12)
+            body = json.dumps({"tokens": list(range(count))}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        body = b'{"tokens":[]}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, _format: str, *_args) -> None:
+        return
 
 
 def main() -> int:
@@ -151,6 +193,37 @@ def main() -> int:
         assert len(plan["candidates"]) == 8
         assert native["llama_cpp"]["next_action"] == "run_native_fit_then_verify"
         assert "--fit-target" in native["llama_cpp"]["proposed_fit_command"]
+        assert effective_thread_count(hardware) == 20
+        assert effective_thread_count({"cpu": {"affinity_count": 80, "cgroup_quota_cpus": 20}}) == 20
+        assert _token_count({"tokens": []}) is None
+        token_server = ThreadingHTTPServer(("127.0.0.1", 0), TokenHandler)
+        token_thread = threading.Thread(target=token_server.serve_forever, daemon=True)
+        token_thread.start()
+        try:
+            built_messages, built_tokens = build_prompt(
+                f"http://127.0.0.1:{token_server.server_port}", "synthetic", 200
+            )
+            assert built_messages[0]["content"]
+            assert 190 <= built_tokens <= 200
+        finally:
+            token_server.shutdown()
+            token_server.server_close()
+            token_thread.join(timeout=2)
+        assert classify_failure(
+            "request (270705 tokens) exceeds the available context size (2048 tokens)", False, 0
+        ) == "workload_invalid"
+        assert classify_failure(
+            "", False, 0,
+            measurements=[{"error": "HTTP 400", "error_class": "request_rejected"}],
+        ) == "request_rejected"
+        assert failure_stops_branch("workload_invalid")
+        assert failure_stops_branch("dependency_missing")
+        assert not failure_allows_gpu_fallback("runtime_error")
+        assert failure_allows_gpu_fallback("oom")
+        assert parse_llama_offload("load_tensors: offloaded 61/65 layers to GPU") == {
+            "offloaded_layers": 61,
+            "total_layers": 65,
+        }
         summary = summarize_measurements(
             [
                 {"wall_s": 1.0, "usage": {"prompt_tokens": 10, "completion_tokens": 5}, "timings": None, "error": None},
@@ -188,6 +261,15 @@ def main() -> int:
         assert capacity["grade"] == "capacity_verified"
         assert capacity["maximum_observed_request_overlap"] == 2
         assert validation_satisfies(capacity, "capacity")
+        load = validate_capacity(
+            [{"usage": {"prompt_tokens": 12}, "start_offset_s": 0.0, "end_offset_s": 0.5, "error": None}],
+            level="load",
+            configured_context=2048,
+            configured_slots=1,
+            target_prompt_tokens=12,
+            required_fill_ratio=0.85,
+        )
+        assert load["grade"] == "load_verified"
         synthetic_trial = {
             "validation": capacity,
             "configuration": {"parallel_slots": 2},

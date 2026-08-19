@@ -267,6 +267,7 @@ def main() -> int:
             run_cmd = [
                 remote_python, remote_scripts + "/benchmark_runner.py",
                 "--plan", remote_raw + "/plan.json",
+                "--hardware", remote_raw + "/hardware.json",
                 "--server", server,
                 "--output", remote_run,
                 "--execute", "--yes",
@@ -277,6 +278,9 @@ def main() -> int:
                 "--requests", str(args.requests),
                 "--capacity-fill-ratio", str(args.capacity_fill_ratio),
             ]
+            llama_caps = hardware.get("backends", {}).get("llama_server", {}).get("capabilities", {})
+            if llama_caps.get("native_fit"):
+                run_cmd.extend(["--native-fit", "--fit-target-mib", "1024"])
             if args.allow_busy_gpu:
                 run_cmd.append("--allow-busy-gpu")
             ssh.run(run_cmd, check=False)

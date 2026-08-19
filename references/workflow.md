@@ -116,9 +116,13 @@ Plan 模式不得启动推理服务、安装软件、下载模型或停止进程
 - `port_busy`：专用端口已占用。
 - `runtime_error`：其他进程退出或运行错误。
 - `dependency_missing`：运行时环境中缺少 `ninja`、Python 模块或动态库。该错误对相同运行时通常是分支不变量，应停止同分支后续显存候选。
+- `workload_invalid`：Token 校准失败、构造的 Prompt 超出目标上下文或压测负载本身无效。该错误与 GPU 层数无关，必须停止当前压测分支，禁止通过降低 `ngl` 重试。
+- `request_rejected`：服务端以 HTTP 4xx 拒绝请求，但尚不足以归为更具体的负载错误。保存状态码和响应体，停止相同请求的资源回退。
 - `placement_mismatch`：规划声称的驻留与实测 VRAM/RAM/日志证据不一致。
 
 每个失败都保留日志尾部和完整启动命令。
+
+只有 `oom` 等已证明随资源压力单调变化的错误才能降低 GPU 层数。`dependency_missing`、`unsupported`、`workload_invalid` 和重复的 HTTP 4xx 是分支不变量，不得消耗剩余试验预算。
 
 ## 报告解释
 
